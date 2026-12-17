@@ -3,7 +3,7 @@
 set -euo pipefail
 
 main() {
-  version="${OPENMD_VERSION:-0.5.1}"
+  version="${OPENMD_VERSION:-0.5.2}"
   version="${version#v}"
   install_dir="${OPENMD_INSTALL_DIR:-$HOME/.local/bin}"
   if [[ "${1:-}" == '--help' ]]; then
@@ -11,7 +11,7 @@ main() {
 Usage: bash install.sh
 Installs openmd to ~/.local/bin without sudo.
 OPENMD_INSTALL_DIR=/path  Choose the installation directory.
-OPENMD_VERSION=0.5.1      Choose a release (an optional v prefix is accepted).
+OPENMD_VERSION=0.5.2      Choose a release (an optional v prefix is accepted).
 Requires Bash, Python 3, and curl. Downloads and verifies SHA256SUMS before installing.
 HELP
     return

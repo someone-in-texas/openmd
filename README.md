@@ -23,7 +23,7 @@ openmd notes.md
 To choose a directory or pin a version, pass environment variables to **bash**:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/someone-in-texas/openmd/releases/download/v0.5.1/install.sh | OPENMD_INSTALL_DIR="$HOME/bin" OPENMD_VERSION=0.5.1 bash
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/someone-in-texas/openmd/releases/download/v0.5.2/install.sh | OPENMD_INSTALL_DIR="$HOME/bin" OPENMD_VERSION=0.5.2 bash
 ```
 
 You can also download `install.sh` from [GitHub Releases](https://github.com/someone-in-texas/openmd/releases), inspect it, and run `bash install.sh`. Rerun the installer to upgrade; remove the installed `openmd` file to uninstall. The installer does not modify your shell configuration. Manual executable and archive downloads are available below.
@@ -31,14 +31,14 @@ You can also download `install.sh` from [GitHub Releases](https://github.com/som
 ## Features
 
 - GitHub-flavored Markdown rendering
-- Syntax highlighting for fenced code blocks
-- Light, dark, and system theme modes
-- Sticky header with source path and generation time
+- Syntax highlighting and a **Copy** button for each code block
+- Light, dark, and system themes with the active choice highlighted
+- A collapsible sticky header with the source path and generation time
 - Local links and images resolved from the Markdown file’s directory, including raw HTML `<img src>` and `srcset`
-- Git status and a selector for the working copy, HEAD, and local branches
-- Stable in-page heading anchors
+- Git status and a selector for the working copy, staged changes, HEAD, and local branches
+- Section links that support Unicode headings and keep the selected Git version
 - Quick actions to save as PDF, copy the Markdown, or copy the file path
-- `--no-open` and `OPENMD_NO_OPEN=1` support for CI or non-interactive use
+- Script-friendly options for printing the preview path and skipping Git or the browser
 
 ## Requirements
 
@@ -56,10 +56,14 @@ You can also download `install.sh` from [GitHub Releases](https://github.com/som
 
 ### Options
 
-- `--title TEXT`: set a custom HTML `<title>`
-- `--version`: print the installed version
-- `--no-open`: generate the preview without launching a browser
-- `-h`, `--help`: print usage information
+| Option | Effect |
+| --- | --- |
+| `--title TEXT` | Set a custom HTML `<title>`. |
+| `--no-open` | Generate the preview without launching a browser. |
+| `--print-path` | Print only the generated HTML path and skip launching a browser. |
+| `--no-git` | Skip Git commands and include only the Markdown on disk. |
+| `--version` | Print the installed version. |
+| `-h`, `--help` | Print usage information. |
 
 ### Environment
 
@@ -86,13 +90,21 @@ Set a custom page title:
 ./openmd --title "Release Notes Preview" CHANGELOG.md
 ```
 
-Write the generated preview into a specific directory:
+Write the generated preview into a specific directory.
 
 ```bash
-OPENMD_OUTPUT_DIR="$PWD/tmp" ./openmd docs/architecture.md
+mkdir -p "$PWD/tmp"
+OPENMD_OUTPUT_DIR="$PWD/tmp" ./openmd README.md
 ```
 
-Use it in CI or scripts without opening a browser:
+Capture the preview path in a script and omit Git snapshots.
+
+```bash
+preview=$(./openmd --print-path --no-git README.md)
+test -s "$preview" && printf 'Preview saved at %s\n' "$preview"
+```
+
+Use the environment variable to suppress the browser in CI.
 
 ```bash
 OPENMD_NO_OPEN=1 ./openmd README.md
@@ -106,21 +118,26 @@ OPENMD_NO_OPEN=1 ./openmd README.md
 openmd: wrote /tmp/openmd.ABC123.html
 ```
 
-That file is a local preview page containing the Markdown and UI controls. Open the generated `.html` file directly in your browser; keep the original source directory available for local links and images.
+Open the generated `.html` file in your browser. Choose **Collapse** to hide the path, controls and Git details while reading. **Expand** brings them back. The **Copy** button beside a code block copies its text. **Save PDF** uses the browser's print dialog with a light theme and the controls hidden.
+
+The HTML contains the source path and Markdown, including any captured Git versions. Use `--no-git` to leave out Git status and other versions. Keep the source directory available for local links and images.
 
 ## Local links and images
 
-Relative paths are resolved from the directory containing the input Markdown, even when the preview is written elsewhere. For example, with `docs/report.md`:
+Relative paths start in the directory containing the input Markdown, even when the preview is written elsewhere. In `docs/report.md`, the following links point to a neighboring document, a data file one directory up, and two local images.
 
 ```markdown
+[Read the appendix](appendix.md)
 [Download the data](../data/results.csv)
 ![Chart](images/chart.png)
-<img src="images/chart.png" alt="Chart">
+<img src="images/chart%20%231.png" alt="Chart 1">
 ```
 
-These point to `data/results.csv` and `docs/images/chart.png`, respectively. Spaces and Unicode in the source directory are supported; use URL encoding for special characters in link destinations (for example, `results%20final.csv` or `chart%23one.png`). In-page links such as `[Results](#results)` stay in the preview. Absolute URLs keep their usual meaning.
+Spaces and Unicode in the source directory work as usual. In link destinations, encode a space as `%20`, a literal `#` as `%23`, and a literal `%` as `%25`. You can also put a path with spaces inside angle brackets, as in `[Notes](<meeting notes.md>)`.
 
-Linked files open or download according to your browser’s handling of their file type; CSV files are not converted into HTML tables. Linked Markdown files are opened as source files; run `openmd` on them for a rendered preview.
+Both `[Results](#results)` and `[Results](./report.md#results)` stay in the preview of `docs/report.md`. A link to `../data/report.md#results` still targets the other file. Absolute URLs keep their usual meaning.
+
+The browser opens or downloads other files according to their type. A linked Markdown file opens as source. Run `openmd docs/appendix.md` for its own rendered preview.
 
 ## Git versions
 
@@ -131,11 +148,13 @@ For a Git-tracked input file, the header shows:
 - Status for the input file itself.
 - A **View** selector, defaulting to **Working copy** (the file on disk, including uncommitted edits).
 
-Choose **Last committed version (HEAD)** to view the file at the current commit, or **Branch: <name>** to view it at a local branch’s tip. This does not check out a branch or modify the repository. Branches where the same file path is absent are shown as unavailable; renames across branches are not followed. Remote branches are not fetched or listed. **Copy Markdown** copies the selected version. Switching **View** returns to the top of the page and clears the previous section anchor.
+Choose **Staged changes** to review the file Git would commit, even if you've edited it again since `git add`. This option appears when the file has a staged change with readable content. Choose **Last committed version (HEAD)** for the current commit or **Branch: &lt;name&gt;** for a local branch's tip.
 
-Links and images in every version resolve against the current source directory. Only the Markdown is versioned in the preview: historical attachments are not extracted from Git, so an asset that exists only on another branch will be unavailable.
+**Copy Markdown** copies the selected version. Switching **View** returns to the top of the page and clears the previous section anchor. Opening a section link in another tab of the same preview keeps the selected version.
 
-All versions and status indicators are captured when you run `openmd`. Run it again to refresh them. Files outside Git, untracked input files, and systems without Git still get the normal preview. A newly staged file in a repository with no commits gets working-copy status without a committed version.
+All Git operations are read-only. Branches missing the same file path appear as unavailable. The preview does not follow renames or fetch remote branches. Links and images in every version use the current source directory, so an attachment that exists only on another branch will be unavailable.
+
+`openmd` captures versions and status when it runs and stores identical Markdown only once. Run it again to refresh them. Files outside Git, untracked files, and systems without Git still get the normal preview. A newly staged file in a repository with no commits has working and staged views.
 
 ## Notes
 

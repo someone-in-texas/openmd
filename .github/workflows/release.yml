@@ -21,7 +21,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Test executable, package, and installer
         run: |
-          bash -n openmd install.sh
+          bash -n openmd
+          bash -n install.sh
           python3 scripts/package.py "v$(./openmd --version | cut -d ' ' -f 2)"
 
   browser:

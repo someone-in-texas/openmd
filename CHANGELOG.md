@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.2
+
+- Preview staged changes alongside the working copy, HEAD and local branches. Store identical versions only once.
+- Capture Git status before writing the preview so it won't count itself as an untracked file.
+- Add `--no-git` to omit Git data and `--print-path` to print the preview path without launching a browser.
+- Keep the selected Git version when opening a section link in another tab. Recognize links back to the current Markdown file and handle Unicode, underscores and duplicate headings.
+- Fix blank previews for some HTML examples and missing first headings in UTF-8 files with a byte order mark.
+- Apply the selected theme to Markdown and highlighted code, show the active mode, and use a light theme for printing.
+- Add a collapsible header, wrap long paths on narrow screens, and provide a copy button for each code block.
+- Test local Markdown links, images and downloads from separate output directories. Check Bash syntax for the CLI and installer independently.
+
 ## 0.5.1
 
 - Add a curl installer at the top of the README, available as a release download.

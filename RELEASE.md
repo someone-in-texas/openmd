@@ -6,12 +6,13 @@ The runtime stays a single Bash/Python script. The release workflow tests Linux 
 2. Run local checks:
 
    ```bash
-   bash -n openmd install.sh
+   bash -n openmd
+   bash -n install.sh
    python3 tests/smoke.py
-   python3 scripts/package.py v0.5.1
+   python3 scripts/package.py v0.5.2
    ```
 
-   Replace `v0.5.1` with the version being released. Packaging checks that the tag matches `openmd --version` and runs smoke tests against the executable extracted from the archive, and tests the packaged installer with successful installs, upgrades, invalid versions, corrupt downloads, and missing dependencies. Installer tests feed the script to Bash on stdin and stub the release downloads; the workflow additionally tests actual public HTTPS downloads after publication.
+   Replace `v0.5.2` with the version being released. Packaging checks that the tag matches `openmd --version` and runs smoke tests against the executable extracted from the archive. It also tests the packaged installer with successful installs, upgrades, invalid versions, corrupt downloads, and missing dependencies. Installer tests feed the script to Bash on stdin and stub the release downloads. The workflow also tests actual public HTTPS downloads after publication.
 
 3. Run the browser checks (Node.js is needed only for tests):
 
@@ -27,8 +28,8 @@ The runtime stays a single Bash/Python script. The release workflow tests Linux 
 
    ```bash
    git push origin main
-   git tag -a v0.5.1 -m "openmd 0.5.1"
-   git push origin v0.5.1
+   git tag -a v0.5.2 -m "openmd 0.5.2"
+   git push origin v0.5.2
    ```
 
 5. Watch **Test and release** in GitHub Actions. The tag run creates a draft release, uploads `openmd`, `openmd-<version>.tar.gz`, `install.sh`, and `SHA256SUMS`, downloads and verifies those assets, then publishes the release and verifies the public executable download and a real curl install, including generating a preview with the installed executable. Inspect the completed run and the release assets before announcing success.

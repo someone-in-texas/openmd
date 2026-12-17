@@ -2,7 +2,7 @@
 # openmd: Render Markdown files into polished HTML previews.
 set -euo pipefail
 
-VERSION="0.5.1"
+VERSION="0.5.2"
 
 usage() {
   cat <<'EOF'
@@ -11,7 +11,9 @@ Usage: openmd [options] <markdown-file>
 Options:
   --title TEXT   Set a custom HTML <title>
   --no-open      Generate the preview without launching a browser
-  --version     Print the installed version
+  --print-path   Print only the HTML path and skip launching a browser
+  --no-git       Skip Git status and version snapshots
+  --version      Print the installed version
   -h, --help     Show this help and exit
 
 Environment:
@@ -22,10 +24,10 @@ Preview features:
   • GitHub-flavored Markdown rendering via Marked.js
   • Syntax highlighting via highlight.js
   • Dark/light themes with system sync and manual toggles
-  • Quick actions for saving PDFs and copying Markdown or paths
-  • Sticky metadata header and safe anchor navigation
+  • Quick actions for saving PDFs and copying Markdown, code or paths
+  • Collapsible metadata header and Unicode section links
   • Local links and images resolved relative to the Markdown file
-  • Git working-copy status, HEAD, and local-branch version selection
+  • Git working-copy status, staged changes, HEAD and local branches
 EOF
 }
 
@@ -58,6 +60,15 @@ parse_args() {
         ;;
       --no-open)
         NO_OPEN=1
+        shift
+        ;;
+      --print-path)
+        PRINT_PATH=1
+        NO_OPEN=1
+        shift
+        ;;
+      --no-git)
+        NO_GIT=1
         shift
         ;;
       -h|--help)
@@ -98,21 +109,6 @@ print(os.path.abspath(sys.argv[1]))
 PY
 }
 
-create_temp_html() {
-  local base_dir="${OPENMD_OUTPUT_DIR:-${TMPDIR:-/tmp}}"
-  if [[ ! -d "$base_dir" ]]; then
-    error "output directory '$base_dir' does not exist"
-    exit 1
-  fi
-  local tmpfile
-  tmpfile=$(mktemp "$base_dir/openmd.XXXXXX") || {
-    error "failed to create temporary file"
-    exit 1
-  }
-  GENERATED_HTML="${tmpfile}.html"
-  mv "$tmpfile" "$GENERATED_HTML"
-}
-
 launch_browser() {
   local target="$1"
   if command -v open >/dev/null 2>&1; then
@@ -131,6 +127,8 @@ launch_browser() {
 
 PAGE_TITLE=""
 NO_OPEN=0
+PRINT_PATH=0
+NO_GIT=0
 MARKDOWN_FILE=""
 
 parse_args "$@"
@@ -147,9 +145,14 @@ BASENAME=$(basename "$ABS_PATH")
 TITLE=${PAGE_TITLE:-"${BASENAME} — Markdown Preview"}
 GENERATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
-create_temp_html
+OUTPUT_DIR="${OPENMD_OUTPUT_DIR:-${TMPDIR:-/tmp}}"
+if [[ ! -d "$OUTPUT_DIR" ]]; then
+  error "output directory '$OUTPUT_DIR' does not exist"
+  exit 1
+fi
 
-python3 - "$GENERATED_HTML" "$ABS_PATH" "$TITLE" "$GENERATED_AT" <<'PY'
+create_temp_html() {
+  python3 - "$OUTPUT_DIR" "$ABS_PATH" "$TITLE" "$GENERATED_AT" "$NO_GIT" <<'PY'
 import html
 import json
 import os
@@ -157,14 +160,16 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 from textwrap import dedent
 
-out_path = pathlib.Path(sys.argv[1])
+output_dir = sys.argv[1]
 markdown_path = pathlib.Path(sys.argv[2])
 title = sys.argv[3]
 generated_at = sys.argv[4]
 
-markdown_text = markdown_path.read_text(encoding="utf-8", errors="replace")
+markdown_text = markdown_path.read_text(encoding="utf-8-sig", errors="replace")
+snapshots = [markdown_text]
 
 
 def git_preview():
@@ -191,8 +196,7 @@ def git_preview():
     except ValueError:
         return None
     tracked = git("ls-files", "--error-unmatch", "--", relative)
-    head_file = git("cat-file", "-t", "HEAD:" + relative)
-    if tracked.returncode and (head_file.returncode or head_file.stdout.strip() != b"blob"):
+    if tracked.returncode and git("cat-file", "-t", "HEAD:" + relative).stdout.strip() != b"blob":
         return None
 
     def status(*paths):
@@ -218,21 +222,35 @@ def git_preview():
     elif branch.returncode:
         branch_name += " at " + commit[:12]
 
-    versions = [{"label": "Working copy", "markdown": markdown_text, "detail": "Current file at generation time"}]
+    versions = [{"label": "Working copy", "snapshot": 0, "detail": "Current file at generation time"}]
+    # Different refs and even different commits often contain the same document.
+    snapshot_ids = {markdown_text: 0}
     cache = {}
 
+    def snapshot(ref):
+        if ref not in cache:
+            blob = git("cat-file", "blob", ref + ":" + relative)
+            cache[ref] = None
+            if not blob.returncode:
+                text = blob.stdout.decode("utf-8-sig", errors="replace")
+                if text not in snapshot_ids:
+                    snapshot_ids[text] = len(snapshots)
+                    snapshots.append(text)
+                cache[ref] = snapshot_ids[text]
+        return cache[ref]
+
     def add_version(label, oid):
-        if oid not in cache:
-            kind = git("cat-file", "-t", oid + ":" + relative)
-            blob = git("show", oid + ":" + relative) if kind.stdout.strip() == b"blob" else None
-            cache[oid] = blob.stdout.decode("utf-8", errors="replace") if blob and not blob.returncode else None
-        text = cache[oid]
+        index = snapshot(oid)
         versions.append({
             "label": label,
-            "markdown": text,
-            "detail": "Commit " + oid[:12] if text is not None else "File absent or unreadable at this revision",
+            "snapshot": index,
+            "detail": "Commit " + oid[:12] if index is not None else "File absent or unreadable at this revision",
         })
 
+    if git("diff", "--cached", "--quiet", "--", relative).returncode == 1:
+        staged = snapshot(":0")
+        if staged is not None:
+            versions.append({"label": "Staged changes", "snapshot": staged, "detail": "Git index at generation time"})
     if commit:
         add_version("Last committed version (HEAD)", commit)
     branches = git("for-each-ref", "--format=%(refname)\t%(objectname)", "refs/heads/")
@@ -247,22 +265,24 @@ def git_preview():
     }
 
 
-git_data = git_preview()
+git_data = None if sys.argv[5] == "1" else git_preview()
 
 
 def safe_json(value):
-    return json.dumps(value).replace('</', '<\\/')
+    # Keep HTML comments and script tags out of the browser's script tokenizer.
+    return json.dumps(value).replace("<", r"\u003c")
 
+file_uri = markdown_path.as_uri()
 data = {
-    "base_html": html.escape(markdown_path.parent.as_uri() + "/", quote=True),
+    "base_html": html.escape(file_uri.rsplit("/", 1)[0] + "/", quote=True),
     "git_json": safe_json(git_data),
     "title_html": html.escape(title),
     "title_json": safe_json(title),
-    "markdown_json": safe_json(markdown_text),
+    "snapshots_json": safe_json(snapshots),
     "header_basename": html.escape(markdown_path.name),
     "header_abspath": html.escape(str(markdown_path)),
     "file_json": safe_json(str(markdown_path)),
-    "basename_json": safe_json(markdown_path.name),
+    "uri_json": safe_json(file_uri),
     "generated_json": safe_json(generated_at),
     "generated_at": generated_at,
 }
@@ -276,14 +296,14 @@ template = dedent("""\
       <title>__TITLE_HTML__</title>
       <meta name="generator" content="openmd script">
       <base href="__BASE_HTML__">
-      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5.2.0/github-markdown.min.css">
-      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/styles/github.min.css" media="(prefers-color-scheme: light)">
-      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+      <link rel="stylesheet" data-theme="light" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5.2.0/github-markdown-light.min.css" media="(prefers-color-scheme: light), print">
+      <link rel="stylesheet" data-theme="dark" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5.2.0/github-markdown-dark.min.css" media="screen and (prefers-color-scheme: dark)">
+      <link rel="stylesheet" data-theme="light" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/styles/github.min.css" media="(prefers-color-scheme: light), print">
+      <link rel="stylesheet" data-theme="dark" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/styles/github-dark.min.css" media="screen and (prefers-color-scheme: dark)">
       <style>
         :root {
           color-scheme: light dark;
           --bg-light: #f6f8fa;
-          --bg-dark: #0d1117;
           --text-light: #24292f;
           --text-dark: #c9d1d9;
           --accent: #2f81f7;
@@ -298,47 +318,75 @@ template = dedent("""\
         }
 
         body {
+          color-scheme: light;
           margin: 0;
           font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
           background-color: var(--surface-light);
           color: var(--text-light);
-          transition: background-color 0.3s ease, color 0.3s ease;
+          --muted: #57606a;
         }
 
         body[data-theme="dark"] {
+          color-scheme: dark;
           background-color: var(--surface-dark);
           color: var(--text-dark);
+          --muted: #a9b4c0;
         }
 
-        header {
+        body > header {
           position: sticky;
           top: 0;
-          display: flex;
-          justify-content: space-between;
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) auto auto;
           align-items: center;
-          gap: 1rem;
-          flex-wrap: wrap;
-          padding: 0.75rem 1.5rem;
+          gap: 0.6rem 1rem;
+          padding: 0.75rem min(4vw, 1.5rem);
+          max-height: 65vh;
+          overflow: auto;
           backdrop-filter: blur(12px);
           background-color: color-mix(in srgb, var(--surface-light) 82%, transparent);
           border-bottom: 1px solid var(--border-light);
           z-index: 10;
         }
 
-        body[data-theme="dark"] header {
+        body[data-theme="dark"] > header {
           background-color: color-mix(in srgb, var(--surface-dark) 82%, transparent);
           border-color: var(--border-dark);
         }
 
         .meta {
-          display: flex;
-          flex-direction: column;
+          min-width: 0;
+          overflow-wrap: anywhere;
           font-size: 0.85rem;
           line-height: 1.35;
         }
 
         .meta strong {
+          display: block;
           font-size: 1rem;
+        }
+
+        .meta span {
+          display: block;
+        }
+
+        #source-details, #git-detail, .footer-note {
+          color: var(--muted);
+        }
+
+        #header-toggle {
+          grid-column: -2 / -1;
+          grid-row: 1;
+        }
+
+        header.collapsed .meta strong {
+          overflow: hidden;
+          white-space: nowrap;
+          text-overflow: ellipsis;
+        }
+
+        header.collapsed :is(#source-details, #controls, #git-panel) {
+          display: none;
         }
 
         .meta code {
@@ -347,7 +395,9 @@ template = dedent("""\
         }
 
         #git-panel {
-          flex-basis: 100%;
+          grid-column: 1 / -1;
+          min-width: 0;
+          overflow-wrap: anywhere;
           font-size: 0.85rem;
         }
 
@@ -355,21 +405,43 @@ template = dedent("""\
           margin-right: 0.5rem;
         }
 
-        #git-status, #git-detail {
+        #git-status {
           display: block;
-          margin: 0.35rem 0;
+          margin-bottom: 0.35rem;
+        }
+
+        #git-detail {
+          margin-left: 0.5rem;
         }
 
         #git-version {
           max-width: 100%;
         }
 
-        .controls {
+        .controls, .themes {
           display: flex;
-          gap: 0.5rem;
+          gap: 0.35rem;
           align-items: center;
           flex-wrap: wrap;
-          justify-content: flex-end;
+        }
+
+        @media (max-width: 960px) {
+          body > header {
+            grid-template-columns: minmax(0, 1fr) auto;
+          }
+
+          .meta {
+            display: contents;
+          }
+
+          #source-details, .controls {
+            grid-column: 1 / -1;
+          }
+
+          #git-detail {
+            display: block;
+            margin: 0.35rem 0 0;
+          }
         }
 
         .control-button {
@@ -377,10 +449,10 @@ template = dedent("""\
           background: var(--surface-light);
           color: var(--text-light);
           border-radius: 999px;
-          padding: 0.35rem 0.9rem;
+          padding: 0.35rem 0.7rem;
           font-size: 0.85rem;
           cursor: pointer;
-          transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+          transition: border-color 0.2s ease;
           white-space: nowrap;
         }
 
@@ -390,9 +462,14 @@ template = dedent("""\
           color: var(--text-dark);
         }
 
-        .control-button:hover {
+        body .control-button:hover {
           border-color: var(--accent);
-          color: var(--accent);
+        }
+
+        body[data-theme] .theme-toggle[aria-pressed="true"] {
+          border-color: var(--accent);
+          background: color-mix(in srgb, var(--accent) 16%, transparent);
+          box-shadow: inset 0 0 0 1px var(--accent);
         }
 
         .toast {
@@ -423,17 +500,16 @@ template = dedent("""\
           transform: translateY(0);
         }
 
-        main {
+        main.markdown-body, .footer-note {
           max-width: min(1100px, 92vw);
-          margin: 0 auto;
-          padding: 2.5rem 1.75rem 3.5rem;
+          margin: 1.25rem auto;
         }
 
         main.markdown-body {
           background: color-mix(in srgb, currentColor 3%, transparent);
           border-radius: 12px;
           border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
-          padding: min(6vw, 3.5rem);
+          padding: min(5vw, 3rem);
         }
 
         main.markdown-body :is(h1, h2, h3, h4, h5, h6) {
@@ -444,6 +520,33 @@ template = dedent("""\
           font-size: 0.9rem;
         }
 
+        .code-block {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) auto;
+          align-items: start;
+          margin-bottom: 1rem;
+          background: var(--bg-light);
+          border-radius: 6px;
+        }
+
+        body[data-theme="dark"] .code-block {
+          background: var(--surface-dark);
+        }
+
+        main.markdown-body .code-block pre {
+          margin: 0;
+          overflow: auto;
+        }
+
+        main.markdown-body pre code.hljs {
+          padding: 0;
+        }
+
+        .code-block .copy-code {
+          margin: 0.6rem;
+          font-size: 0.8rem;
+        }
+
         main.markdown-body code:not(pre code) {
           padding: 0.15em 0.35em;
           border-radius: 4px;
@@ -451,16 +554,8 @@ template = dedent("""\
         }
 
         .footer-note {
-          margin-top: 3rem;
           font-size: 0.8rem;
-          color: color-mix(in srgb, currentColor 60%, transparent);
-          border-top: 1px dashed color-mix(in srgb, currentColor 50%, transparent);
-          padding-top: 1rem;
-        }
-
-        .footer-note a {
-          color: inherit;
-          text-decoration: underline;
+          line-height: 1.5;
         }
 
         .fallback-markdown {
@@ -475,26 +570,35 @@ template = dedent("""\
         }
 
         @media print {
-          body {
+          body[data-theme] {
+            color-scheme: light;
             background: #ffffff;
             color: #000000;
           }
 
-          header,
+          body > header,
+          .copy-code,
           .footer-note,
           .toast {
             display: none !important;
           }
 
-          main {
-            max-width: none;
-            padding: 0;
-          }
-
           main.markdown-body {
+            max-width: none;
+            margin: 0;
             border: none;
             background: transparent;
             padding: 0;
+          }
+
+          body[data-theme] .code-block {
+            display: block;
+            background: transparent;
+          }
+
+          main.markdown-body .code-block pre code {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
           }
         }
       </style>
@@ -503,17 +607,22 @@ template = dedent("""\
       <header>
         <div class="meta">
           <strong>__HEADER_BASENAME__</strong>
-          <span>Source: <code>__HEADER_ABSPATH__</code></span>
-          <span>Generated: <time datetime="__GENERATED_AT__">__GENERATED_AT__</time></span>
+          <div id="source-details">
+            <span>Source: <code>__HEADER_ABSPATH__</code></span>
+            <span>Generated: <time datetime="__GENERATED_AT__">__GENERATED_AT__</time></span>
+          </div>
         </div>
-        <div class="controls">
+        <div class="controls" id="controls">
           <button type="button" class="control-button" data-action="print">Save PDF</button>
           <button type="button" class="control-button" data-action="copy-markdown">Copy Markdown</button>
           <button type="button" class="control-button" data-action="copy-path">Copy Path</button>
-          <button type="button" class="control-button theme-toggle" data-mode="light">Light</button>
-          <button type="button" class="control-button theme-toggle" data-mode="system">System</button>
-          <button type="button" class="control-button theme-toggle" data-mode="dark">Dark</button>
+          <div class="themes" role="group" aria-label="Theme">
+            <button type="button" class="control-button theme-toggle" data-mode="light">Light</button>
+            <button type="button" class="control-button theme-toggle" data-mode="system">System</button>
+            <button type="button" class="control-button theme-toggle" data-mode="dark">Dark</button>
+          </div>
         </div>
+        <button type="button" class="control-button" id="header-toggle" aria-expanded="true" aria-controls="source-details controls git-panel">Collapse</button>
         <div id="git-panel" hidden>
           <span id="git-status"></span>
           <label for="git-version">View</label>
@@ -527,17 +636,20 @@ template = dedent("""\
       <script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/highlight.min.js"></script>
       <script>
         const SOURCE = {
-          markdown: __MARKDOWN_JSON__,
+          snapshots: __SNAPSHOTS_JSON__,
           git: __GIT_JSON__,
           title: __TITLE_JSON__,
           file: __FILE_JSON__,
-          basename: __BASENAME_JSON__,
+          uri: __URI_JSON__,
           generated: __GENERATED_JSON__
         };
       </script>
       <script>
         (() => {
-          let sourceMarkdown = SOURCE.markdown;
+          let sourceMarkdown = SOURCE.snapshots[0];
+          const header = document.querySelector('body > header');
+          const sourceURL = new URL(SOURCE.uri);
+          const sections = new Map();
           const contentEl = document.getElementById('content');
           const toastEl = document.querySelector('.toast');
           let toastTimer = null;
@@ -545,56 +657,27 @@ template = dedent("""\
           const THEME_STORAGE_KEY = 'openmd-theme';
           const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
-          const createSlugger = () => {
-            const seen = new Map();
-            return {
-              slug(value) {
-                const base = String(value)
-                  .trim()
-                  .toLowerCase()
-                  .replace(/<[^>]+>/g, '')
-                  .replace(/[^a-z0-9\\s-]/g, '')
-                  .replace(/\\s+/g, '-')
-                  .replace(/-+/g, '-')
-                  .replace(/^-|-$/g, '');
-                const count = seen.get(base) || 0;
-                seen.set(base, count + 1);
-                return count ? `${base}-${count}` : base;
-              },
-              reset() {
-                seen.clear();
-              }
-            };
-          };
-
-          const ensureMarked = () => {
-            if (window.marked && typeof window.marked.parse === 'function') {
-              return window.marked;
-            }
-            console.warn('openmd: marked CDN unavailable, using fallback renderer');
-            return null;
-          };
-
-          const markedRef = ensureMarked();
-          const slugger = markedRef && typeof markedRef.Slugger === 'function'
-            ? new markedRef.Slugger()
-            : createSlugger();
-
-          if (markedRef) {
-            const renderer = new markedRef.Renderer();
-            renderer.heading = (text, level, raw) => {
-              const slug = slugger.slug(raw);
-              return `<h${level} id="${slug}">${text}</h${level}>`;
-            };
-
-            markedRef.use({ renderer });
-            markedRef.setOptions({
-              gfm: true,
-              breaks: false,
-              mangle: false,
-              headerIds: true
+          // Build IDs from rendered text so formatting and entities don't affect links.
+          const indexHeadings = () => {
+            contentEl.querySelectorAll('[id]').forEach(el => sections.set(el.id, el));
+            const counts = new Map();
+            contentEl.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(heading => {
+              if (heading.id) return;
+              const base = heading.textContent.normalize().trim().toLowerCase()
+                .replace(/[^\\p{L}\\p{M}\\p{N}\\s_-]/gu, '')
+                .replace(/[\\s-]+/g, '-').replace(/^-|-$/g, '') || 'section';
+              let count = counts.get(base) || 0;
+              let id = base;
+              while (sections.has(id)) id = base + '-' + ++count;
+              counts.set(base, count);
+              // A heading like "Content" must not shadow the preview's own controls.
+              heading.id = document.getElementById(id) ? 'openmd:' + id : id;
+              sections.set(id, heading);
             });
-          }
+          };
+
+          const markedRef = window.marked;
+          if (!markedRef) console.warn('openmd: marked CDN unavailable, using fallback renderer');
 
           const escapeHtml = (value) => value
             .replace(/&/g, '&amp;')
@@ -605,22 +688,9 @@ template = dedent("""\
 
           const fallbackRender = (markdown) => `<pre class="fallback-markdown">${escapeHtml(markdown)}</pre>`;
 
-          const locateHeading = (rawId) => {
-            if (!rawId) return null;
-            const candidates = new Set([rawId]);
-            const collapsedHyphen = rawId.replace(/-+/g, '-');
-            candidates.add(collapsedHyphen);
-            const lower = rawId.toLowerCase();
-            candidates.add(lower);
-            candidates.add(lower.replace(/-+/g, '-'));
-            for (const candidate of candidates) {
-              if (!candidate) continue;
-              const el = document.getElementById(candidate);
-              if (el) {
-                return el;
-              }
-            }
-            return null;
+          const locateHeading = (id) => {
+            const lower = id.toLowerCase();
+            return sections.get(id) || sections.get(lower) || sections.get(lower.replace(/-+/g, '-'));
           };
 
           const scrollToHash = (hash, behavior = 'smooth') => {
@@ -632,30 +702,59 @@ template = dedent("""\
               return false;
             }
             if (!id) return false;
-            const target = locateHeading(id);
+            const target = locateHeading(id.normalize());
             if (!target) return false;
-            target.style.scrollMarginTop = `${document.querySelector('header').getBoundingClientRect().height + 16}px`;
+            target.style.scrollMarginTop = `${header.getBoundingClientRect().height + 16}px`;
             target.scrollIntoView({ behavior, block: 'start' });
             return true;
           };
 
-          const renderMarkdown = () => {
-            slugger.reset();
-            if (markedRef) {
-              contentEl.innerHTML = markedRef.parse(sourceMarkdown);
-              if (window.hljs && typeof window.hljs.highlightAll === 'function') {
-                window.hljs.highlightAll();
+          const prepareCode = (code) => {
+            const pre = code.parentElement;
+            const block = document.createElement('div');
+            block.className = 'code-block';
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'control-button copy-code';
+            button.textContent = 'Copy';
+            button.setAttribute('aria-label', 'Copy code');
+            button.addEventListener('click', () => copyText(code.textContent, 'Code copied'));
+            pre.replaceWith(block);
+            block.append(pre, button);
+            if (window.hljs && typeof window.hljs.highlightElement === 'function') {
+              window.hljs.highlightElement(code);
+            }
+          };
+
+          const linkSection = (anchor) => {
+            // The source-directory base also applies to fragments. Only redirect
+            // bare fragments and explicit links to this exact source document.
+            const href = anchor.getAttribute('href');
+            if (!href.startsWith('#')) {
+              if (!anchor.hash || anchor.protocol !== 'file:' || anchor.search ||
+                  anchor.host !== sourceURL.host || anchor.hasAttribute('download')) return;
+              try {
+                if (decodeURIComponent(anchor.pathname) !== decodeURIComponent(sourceURL.pathname)) return;
+              } catch (err) {
+                return; // Malformed escapes must not interrupt the rest of the preview.
               }
+            }
+            const url = new URL(window.location.href);
+            url.hash = anchor.hash || '#';
+            anchor.href = url.href;
+            anchor.dataset.openmdHash = url.hash || '#';
+          };
+
+          const renderMarkdown = () => {
+            sections.clear();
+            if (markedRef && typeof markedRef.parse === 'function') {
+              contentEl.innerHTML = markedRef.parse(sourceMarkdown, { gfm: true });
+              indexHeadings();
+              contentEl.querySelectorAll('pre > code').forEach(prepareCode);
+              contentEl.querySelectorAll('a[href]').forEach(linkSection);
             } else {
               contentEl.innerHTML = fallbackRender(sourceMarkdown);
             }
-            // The source-directory base also affects fragments. Keep their actual
-            // URLs in this preview, including when opened in another tab.
-            contentEl.querySelectorAll('a[href^="#"]').forEach((anchor) => {
-              const hash = anchor.getAttribute('href');
-              anchor.dataset.openmdHash = hash;
-              anchor.href = new URL(hash, window.location.href).href;
-            });
           };
 
           const initGit = () => {
@@ -668,25 +767,36 @@ template = dedent("""\
             SOURCE.git.versions.forEach((version, index) => {
               const option = document.createElement('option');
               option.value = String(index);
-              option.textContent = version.label + (version.markdown === null ? ' (file unavailable)' : '');
-              option.disabled = version.markdown === null;
+              option.textContent = version.label + (version.snapshot === null ? ' (file unavailable)' : '');
+              option.disabled = version.snapshot === null;
               select.appendChild(option);
             });
-            const update = () => {
+            const readView = () => {
+              const index = new URL(window.location.href).searchParams.get('openmd-view');
+              const requested = SOURCE.git.versions[index];
+              select.value = requested && requested.snapshot != null ? index : '0';
               const version = SOURCE.git.versions[Number(select.value)];
-              sourceMarkdown = version.markdown;
-              detail.textContent = `${version.label} · ${version.detail}`;
-              renderMarkdown();
-              // A hash or the browser's scroll anchoring can otherwise jump to
-              // an unrelated position in the newly rendered version.
-              const previewURL = new URL(window.location.href);
-              previewURL.hash = '';
-              history.replaceState(null, '', previewURL.href);
-              requestAnimationFrame(() => window.scrollTo({ top: 0, left: 0, behavior: 'instant' }));
+              sourceMarkdown = SOURCE.snapshots[version.snapshot];
+              detail.textContent = version.detail;
             };
-            select.value = '0';
-            select.addEventListener('change', update);
-            detail.textContent = `${SOURCE.git.versions[0].label} · ${SOURCE.git.versions[0].detail}`;
+            select.addEventListener('change', () => {
+              // Keep the view in the URL so a section opened in another tab
+              // selects the right snapshot before scrolling to the heading.
+              const url = new URL(window.location.href);
+              url.hash = '';
+              if (select.value === '0') url.searchParams.delete('openmd-view');
+              else url.searchParams.set('openmd-view', select.value);
+              history.replaceState(null, '', url.href);
+              readView();
+              renderMarkdown();
+              requestAnimationFrame(() => window.scrollTo({ top: 0, left: 0, behavior: 'instant' }));
+            });
+            window.addEventListener('popstate', () => {
+              const previous = select.value;
+              readView();
+              if (select.value !== previous) renderMarkdown();
+            });
+            readView();
             panel.hidden = false;
           };
 
@@ -694,13 +804,20 @@ template = dedent("""\
             const resolved = mode === 'system' ? (mediaQuery.matches ? 'dark' : 'light') : mode;
             document.body.setAttribute('data-theme', resolved);
             document.body.setAttribute('data-theme-mode', mode);
+            document.head.querySelectorAll('link[data-theme]').forEach(link => {
+              if (link.dataset.theme === 'light') link.media = resolved === 'light' ? 'all' : 'print';
+              else link.media = resolved === 'dark' ? 'screen' : 'not all';
+            });
+            header.querySelectorAll('.theme-toggle').forEach(btn => {
+              btn.setAttribute('aria-pressed', String(btn.dataset.mode === mode));
+            });
           };
 
           const initTheme = () => {
             let initialTheme = 'system';
             try {
               const stored = localStorage.getItem(THEME_STORAGE_KEY);
-              if (stored) {
+              if (['light', 'dark', 'system'].includes(stored)) {
                 initialTheme = stored;
               }
             } catch (err) {
@@ -708,17 +825,11 @@ template = dedent("""\
             }
             applyTheme(initialTheme);
             mediaQuery.addEventListener('change', () => {
-              let mode = 'system';
-              try {
-                mode = localStorage.getItem(THEME_STORAGE_KEY) || 'system';
-              } catch (err) {
-                mode = 'system';
-              }
-              if (mode === 'system') {
+              if (document.body.dataset.themeMode === 'system') {
                 applyTheme('system');
               }
             });
-            const themeButtons = document.querySelectorAll('button.theme-toggle');
+            const themeButtons = header.querySelectorAll('button.theme-toggle');
             themeButtons.forEach((btn) => {
               btn.addEventListener('click', () => {
                 const mode = btn.dataset.mode || 'system';
@@ -781,7 +892,14 @@ template = dedent("""\
           };
 
           const initActions = () => {
-            const actionButtons = document.querySelectorAll('[data-action]');
+            const toggle = document.getElementById('header-toggle');
+            toggle.addEventListener('click', () => {
+              const collapsed = header.classList.toggle('collapsed');
+              toggle.setAttribute('aria-expanded', String(!collapsed));
+              toggle.textContent = collapsed ? 'Expand' : 'Collapse';
+              header.scrollTop = 0;
+            });
+            const actionButtons = header.querySelectorAll('[data-action]');
             actionButtons.forEach((btn) => {
               btn.addEventListener('click', () => {
                 const action = btn.dataset.action;
@@ -804,17 +922,18 @@ template = dedent("""\
 
           const initAnchors = () => {
             if (window.location.hash) {
-              requestAnimationFrame(() => {
-                scrollToHash(window.location.hash, 'auto');
-              });
+              // Let native fragment navigation and local image layout finish first.
+              window.addEventListener('load', () => {
+                requestAnimationFrame(() => scrollToHash(window.location.hash, 'auto'));
+              }, { once: true });
             }
             window.addEventListener('hashchange', () => {
               scrollToHash(window.location.hash);
             });
-            document.addEventListener('click', (event) => {
+            contentEl.addEventListener('click', (event) => {
               if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
               const anchor = event.target.closest && event.target.closest('a[data-openmd-hash]');
-              if (!anchor) {
+              if (!anchor || (anchor.target && anchor.target !== '_self') || anchor.hasAttribute('download')) {
                 return;
               }
               const href = anchor.dataset.openmdHash;
@@ -822,7 +941,8 @@ template = dedent("""\
                 return;
               }
               event.preventDefault();
-              const success = scrollToHash(href, 'smooth');
+              if (href === '#') window.scrollTo({ top: 0, behavior: 'smooth' });
+              const success = href === '#' || scrollToHash(href, 'smooth');
               if (success && window.location.hash !== href) {
                 const previewURL = new URL(window.location.href);
                 previewURL.hash = href;
@@ -832,9 +952,9 @@ template = dedent("""\
           };
 
           const init = () => {
-            renderMarkdown();
             initGit();
             initTheme();
+            renderMarkdown();
             initAnchors();
             initActions();
           };
@@ -842,7 +962,7 @@ template = dedent("""\
           init();
         })();
       </script>
-      <div class="footer-note markdown-body">
+      <div class="footer-note">
         <p>Preview generated by <code>openmd</code> at __GENERATED_AT__. Run openmd again to refresh file contents and Git status.</p>
       </div>
     </body>
@@ -854,9 +974,9 @@ replacements = {
     "__GIT_JSON__": data["git_json"],
     "__TITLE_HTML__": data["title_html"],
     "__TITLE_JSON__": data["title_json"],
-    "__MARKDOWN_JSON__": data["markdown_json"],
+    "__SNAPSHOTS_JSON__": data["snapshots_json"],
     "__FILE_JSON__": data["file_json"],
-    "__BASENAME_JSON__": data["basename_json"],
+    "__URI_JSON__": data["uri_json"],
     "__GENERATED_JSON__": data["generated_json"],
     "__HEADER_BASENAME__": data["header_basename"],
     "__HEADER_ABSPATH__": data["header_abspath"],
@@ -866,10 +986,24 @@ replacements = {
 # Substitute once so source text containing placeholder names stays unchanged.
 template = re.sub(r"__[A-Z_]+__", lambda match: replacements.get(match[0], match[0]), template)
 
-out_path.write_text(template, encoding="utf-8")
+# Capture Git status before creating anything inside the source repository.
+try:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_dir,
+                                     prefix="openmd.", suffix=".html", delete=False) as output:
+        output.write(template)
+    print(output.name)
+except OSError as exc:
+    sys.exit("openmd: failed to write preview: " + str(exc))
 PY
+}
 
-printf 'openmd: wrote %s\n' "$GENERATED_HTML"
+GENERATED_HTML=$(create_temp_html)
+
+if [[ "$PRINT_PATH" -eq 1 ]]; then
+  printf '%s\n' "$GENERATED_HTML"
+else
+  printf 'openmd: wrote %s\n' "$GENERATED_HTML"
+fi
 
 if [[ "${NO_OPEN:-0}" -eq 0 && -z "${OPENMD_NO_OPEN:-}" ]]; then
   if ! launch_browser "$GENERATED_HTML"; then
